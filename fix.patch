@@ -1,0 +1,760 @@
+From 444852be07e8780958245d7cf8f8779fdad511ea Mon Sep 17 00:00:00 2001
+From: SIMSUE Labs <simsue1234@gmail.com>
+Date: Sat, 5 Dec 2026 15:18:11 +0900
+Subject: [PATCH] fix(memory): map session ids the memory scope grammar rejects
+
+A session id is chosen by the application, but a memory scope value may only
+contain `A-Za-z0-9._:-`. Ids that contain `/` (owner/repo, app:owner/repo),
+whitespace, `@` or non-ASCII text therefore cannot form `session:<id>`. The
+capsule builder catches the parse error, so the turn completes with no memory
+and only a WARNING log line: `invalid scope: 'session:...'`.
+
+`openminion.base.memory_scope.session_scope` is now the single mapping from a
+session id to a scope value, used everywhere a session scope is built. Ids the
+grammar accepts are unchanged, so existing records keep their scope and need no
+migration. Any other id keeps a readable prefix and gains a digest of the
+original id (`owner/repo` -> `session:owner_repo.65e817eec8cd71ed`), which is
+deterministic, idempotent and unique between different ids.
+
+Scopes that are not session scopes (agent, project, global), delivery targets,
+session DB keys, chat keys and source refs are untouched.
+
+Unit and integration tests cover the mapping and a recorded turn that is
+recalled through the capsule for a `/`-containing session id.
+---
+ src/openminion/base/memory_scope.py           |  76 +++++++++++
+ .../cli/interactive/runtime/controls.py       |   3 +-
+ .../brain/adapters/context/bridges/memory.py  |   3 +-
+ .../modules/brain/adapters/memory/runtime.py  |  11 +-
+ .../modules/brain/execution/memory/base.py    |   3 +-
+ .../modules/brain/loop/recursive/memory.py    |   3 +-
+ .../modules/context/knowledge/viewer.py       |   3 +-
+ .../modules/memory/diagnostics/export.py      |   3 +-
+ .../memory/diagnostics/introspection.py       |  10 +-
+ .../memory/runtime/remote_transport.py        |   5 +-
+ .../memory/runtime/retrieval_pipeline.py      |   3 +-
+ .../modules/memory/runtime/scope.py           |   4 +-
+ .../memory/runtime/session_lifecycle.py       |   3 +-
+ .../modules/memory/runtime/turn_recording.py  |   7 +-
+ .../modules/memory/runtime/utility_planner.py |   3 +-
+ .../modules/memory/submissions/sdk_path.py    |   3 +-
+ .../modules/memory/surfacing/agent_context.py |   3 +-
+ src/openminion/modules/tool/runtime/memory.py |   4 +-
+ src/openminion/services/context/adapter.py    |   3 +-
+ src/openminion/services/context/session.py    |   5 +-
+ tests/memory/runtime/test_scope_values.py     | 119 ++++++++++++++++++
+ 21 files changed, 247 insertions(+), 30 deletions(-)
+ create mode 100644 src/openminion/base/memory_scope.py
+ create mode 100644 tests/memory/runtime/test_scope_values.py
+
+diff --git a/src/openminion/base/memory_scope.py b/src/openminion/base/memory_scope.py
+new file mode 100644
+index 00000000..134285fc
+--- /dev/null
++++ b/src/openminion/base/memory_scope.py
+@@ -0,0 +1,76 @@
++"""Memory-scope values derived from application session ids.
++
++A memory scope is ``<kind>:<value>`` and the value may only contain
++``A-Za-z0-9._:-``. Applications, however, name sessions freely: ``owner/repo``
++and ``app:owner/repo`` are natural choices, and a scope value rejects ``/``,
++whitespace, ``@`` and non-ASCII text. Building ``session:<session_id>`` by hand
++therefore loses memory for those sessions: the scope fails to parse and the
++turn continues without a memory capsule.
++
++This module owns the one mapping from a session id to a scope value, so every
++reader and writer derives the same scope for the same session. An id the
++grammar already accepts is returned unchanged, so scopes stored by earlier
++versions keep their exact value and need no migration.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import re
++
++SCOPE_VALUE_CHARS = frozenset(
++    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:-_"
++)
++_SCOPE_VALUE_PATTERN = re.compile(r"[A-Za-z0-9._:-]+")
++# Characters kept in the readable prefix of a mapped value. A dot separates that
++# prefix from the digest, so it is replaced inside the prefix itself.
++_SLUG_CHARS = SCOPE_VALUE_CHARS - frozenset(".")
++
++
++def is_scope_value(text: str) -> bool:
++    """Return True when ``text`` can be used as a scope value unchanged."""
++
++    return bool(text) and _SCOPE_VALUE_PATTERN.fullmatch(text) is not None
++
++
++def scope_value(value: str) -> str:
++    """Return ``value`` in the character set a memory scope accepts.
++
++    A value the grammar accepts is returned as-is. Any other value keeps a
++    readable prefix and gains a digest of the original value, e.g.
++    ``owner/repo`` -> ``owner_repo.65e817eec8cd71ed``. The digest keeps the
++    mapping deterministic and unique between different values, and prevents a
++    mapped value from colliding with a plain value that happens to look like
++    its prefix.
++
++    The function is idempotent: its own output already fits the grammar.
++    """
++
++    text = str(value or "")
++    if is_scope_value(text):
++        return text
++    if not text:
++        # An empty session id cannot form a scope; keep the previous failure.
++        return text
++    slug = "".join(char if char in _SLUG_CHARS else "_" for char in text)
++    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
++    return f"{slug}.{digest}"
++
++
++def session_scope(session_id: str) -> str:
++    """Return the canonical ``session:<session_id>`` memory scope.
++
++    Use this instead of formatting the scope by hand: a raw session id may
++    contain characters the scope grammar rejects, and every reader and writer
++    must derive the same scope for the same session.
++    """
++
++    return f"session:{scope_value(session_id)}"
++
++
++__all__ = [
++    "SCOPE_VALUE_CHARS",
++    "is_scope_value",
++    "scope_value",
++    "session_scope",
++]
+diff --git a/src/openminion/cli/interactive/runtime/controls.py b/src/openminion/cli/interactive/runtime/controls.py
+index c9f611d8..b50b919f 100644
+--- a/src/openminion/cli/interactive/runtime/controls.py
++++ b/src/openminion/cli/interactive/runtime/controls.py
+@@ -3,6 +3,7 @@ from contextlib import closing
+ from pathlib import Path
+ from typing import TYPE_CHECKING, Any, Mapping
+ 
++from openminion.base.memory_scope import session_scope
+ from openminion.api.core.lifecycle import close_runtime_session
+ from openminion.base.config import RunProfileOverrides
+ from openminion.base.config.action_policy import (
+@@ -681,7 +682,7 @@ class RuntimeControlsMixin:
+     def _memory_report_scopes(self) -> list[str]:
+         scopes: list[str] = []
+         if self.is_bound and self.session_id:
+-            scopes.append(f"session:{self.session_id}")
++            scopes.append(session_scope(self.session_id))
+         agent_id = str(getattr(self, "agent_id", "") or "").strip()
+         if agent_id:
+             scopes.append(f"agent:{agent_id}")
+diff --git a/src/openminion/modules/brain/adapters/context/bridges/memory.py b/src/openminion/modules/brain/adapters/context/bridges/memory.py
+index ee09bd3f..1ffcae70 100644
+--- a/src/openminion/modules/brain/adapters/context/bridges/memory.py
++++ b/src/openminion/modules/brain/adapters/context/bridges/memory.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ 
+ from typing import Any
+ 
++from openminion.base.memory_scope import session_scope
+ from openminion.modules.brain.constants import DEFAULT_MEMORY_DB_FILENAME
+ from openminion.modules.context.memory_client import (
+     SESSION_START_RECALL_TYPES,
+@@ -99,7 +100,7 @@ class BridgeMemoryClient:
+             )
+             return scopes
+         if session_id:
+-            return [f"session:{session_id}"]
++            return [session_scope(session_id)]
+         return ["global:default"]
+ 
+     def _session_start_recall_scopes(self, *, agent_id: str) -> list[str]:
+diff --git a/src/openminion/modules/brain/adapters/memory/runtime.py b/src/openminion/modules/brain/adapters/memory/runtime.py
+index 9e2c1a3f..75787ffd 100644
+--- a/src/openminion/modules/brain/adapters/memory/runtime.py
++++ b/src/openminion/modules/brain/adapters/memory/runtime.py
+@@ -7,6 +7,7 @@ import uuid
+ from datetime import datetime, timezone
+ from typing import Any
+ 
++from openminion.base.memory_scope import session_scope
+ from openminion.modules.brain.interfaces import BRAIN_ADAPTER_INTERFACE_VERSION
+ from openminion.modules.memory.models import (
+     ArtifactRef,
+@@ -302,7 +303,7 @@ class MemctlAdapter:
+     def _normalize_scope(self, scope: str) -> str:
+         if _SCOPE_PATTERN.match(str(scope or "")):
+             return str(scope)
+-        return f"session:{scope}"
++        return session_scope(scope)
+ 
+     def _build_artifact_refs(
+         self, evidence_refs: list[str] | None
+@@ -389,7 +390,7 @@ class MemctlAdapter:
+         filters: dict[str, Any] | None = None,
+     ) -> list[dict[str, Any]]:
+         del filters
+-        scopes = [f"session:{session_id}", f"agent:{agent_id}"]
++        scopes = [session_scope(session_id), f"agent:{agent_id}"]
+         rows = self._search_records(
+             query=query,
+             scopes=scopes,
+@@ -419,7 +420,7 @@ class MemctlAdapter:
+         mode_name: str | None = None,
+     ) -> list[dict[str, Any]]:
+         del mode_name
+-        scopes = [f"session:{session_id}", f"agent:{agent_id}"]
++        scopes = [session_scope(session_id), f"agent:{agent_id}"]
+         rows = self._search_records(
+             query=query,
+             scopes=scopes,
+@@ -500,7 +501,7 @@ class MemctlAdapter:
+         )
+         if not facts:
+             fallback = self._list_records(
+-                scopes=[f"session:{session_id}", f"agent:{self._agent_id}"],
++                scopes=[session_scope(session_id), f"agent:{self._agent_id}"],
+                 types=["fact"],
+                 limit=max(1, int(limit)),
+             )
+@@ -640,7 +641,7 @@ class MemctlAdapter:
+             if not text:
+                 continue
+             self.put_record(
+-                scope=f"session:{session_id}",
++                scope=session_scope(session_id),
+                 record_type="fact",
+                 title=text[:80],
+                 content={"text": text},
+diff --git a/src/openminion/modules/brain/execution/memory/base.py b/src/openminion/modules/brain/execution/memory/base.py
+index afa36dd7..b42a2cd2 100644
+--- a/src/openminion/modules/brain/execution/memory/base.py
++++ b/src/openminion/modules/brain/execution/memory/base.py
+@@ -17,6 +17,7 @@ from .records import (
+     _decision_card_content,
+     _post_completion_critique_content,
+ )
++from openminion.base.memory_scope import session_scope
+ from openminion.modules.memory.runtime.scope import (
+     emit_write_decision,
+ )
+@@ -101,7 +102,7 @@ def write_decision_memory(
+     route = str(content.get("route_chosen", "") or "").strip() or "unknown"
+     try:
+         kwargs = {
+-            "scope": f"session:{session_id}",
++            "scope": session_scope(session_id),
+             "record_type": "decision",
+             "title": f"Decision: {route}",
+             "content": content,
+diff --git a/src/openminion/modules/brain/loop/recursive/memory.py b/src/openminion/modules/brain/loop/recursive/memory.py
+index ddf1b110..7f46bdc9 100644
+--- a/src/openminion/modules/brain/loop/recursive/memory.py
++++ b/src/openminion/modules/brain/loop/recursive/memory.py
+@@ -16,6 +16,7 @@ from .schemas import (
+     iso_now,
+ )
+ from .payloads import _dedupe_keep_order
++from openminion.base.memory_scope import session_scope
+ from openminion.base.constants import STATE_KEY_ACTIVE
+ 
+ 
+@@ -415,7 +416,7 @@ def _stage_memory_candidates(
+         evidence = intent.evidence_refs or fallback_evidence
+         try:
+             record_id = self._memctl.stage_candidate(
+-                scope=f"session:{session_id}",
++                scope=session_scope(session_id),
+                 record_type=intent.intent_type,
+                 title=intent.title,
+                 content=intent.content,
+diff --git a/src/openminion/modules/context/knowledge/viewer.py b/src/openminion/modules/context/knowledge/viewer.py
+index 9fcd3836..ce0ec35e 100644
+--- a/src/openminion/modules/context/knowledge/viewer.py
++++ b/src/openminion/modules/context/knowledge/viewer.py
+@@ -6,6 +6,7 @@ import importlib
+ from pathlib import Path
+ from typing import Any, Mapping, cast
+ 
++from openminion.base.memory_scope import session_scope
+ from openminion.base.config import OpenMinionConfig
+ from openminion.cli.config import CLIRoots
+ from openminion.modules.context.knowledge.config import (
+@@ -453,7 +454,7 @@ def _scope_values(request: GraphViewerRequest) -> tuple[str, ...]:
+     session_id = request.session_id.strip()
+     agent_id = request.agent_id.strip()
+     if session_id:
+-        scopes.append(f"session:{session_id}")
++        scopes.append(session_scope(session_id))
+     if agent_id:
+         scopes.append(f"agent:{agent_id}")
+     return tuple(dict.fromkeys(scopes))
+diff --git a/src/openminion/modules/memory/diagnostics/export.py b/src/openminion/modules/memory/diagnostics/export.py
+index a8b0d3c4..fb078067 100644
+--- a/src/openminion/modules/memory/diagnostics/export.py
++++ b/src/openminion/modules/memory/diagnostics/export.py
+@@ -3,6 +3,7 @@ from datetime import datetime, timezone
+ from pathlib import Path
+ from typing import Any
+ 
++from openminion.base.memory_scope import session_scope as _session_scope
+ from openminion.modules.memory.diagnostics.introspection import build_memory_snapshot
+ from openminion.modules.memory.storage.base import ListQueryOptions
+ 
+@@ -20,7 +21,7 @@ def export_memory_debug(adapter: Any, output_dir: Path, *, session_id: str) -> P
+     out_dir.mkdir(parents=True, exist_ok=True)
+ 
+     agent_scope = f"agent:{adapter._agent_id}"  # noqa: SLF001
+-    session_scope = f"session:{session_id}"
++    session_scope = _session_scope(session_id)
+ 
+     def _to_dicts(records: list[Any]) -> list[dict]:
+         result = []
+diff --git a/src/openminion/modules/memory/diagnostics/introspection.py b/src/openminion/modules/memory/diagnostics/introspection.py
+index 597d9380..6c4bf869 100644
+--- a/src/openminion/modules/memory/diagnostics/introspection.py
++++ b/src/openminion/modules/memory/diagnostics/introspection.py
+@@ -6,6 +6,8 @@ from typing import Any
+ 
+ from pydantic import BaseModel, ConfigDict, Field
+ 
++from openminion.base.memory_scope import session_scope
++
+ 
+ class MemoryRuntimeSnapshot(BaseModel):
+     model_config = ConfigDict(extra="forbid")
+@@ -104,7 +106,7 @@ def export_to_files(
+     out.mkdir(parents=True, exist_ok=True)
+ 
+     for scope_key, filename in [
+-        (f"session:{session_id}", "session_records.json"),
++        (session_scope(session_id), "session_records.json"),
+         (f"agent:{agent_id}", "agent_records.json"),
+         ("global:system", "global_records.json"),
+     ]:
+@@ -129,7 +131,7 @@ def build_memory_snapshot(
+     """MRIR-02: Build a bounded memory runtime snapshot from a memory store."""
+     snapshot = MemoryRuntimeSnapshot(
+         snapshot_timestamp=_utc_now_isoformat(),
+-        scope_filter=f"session:{session_id}",
++        scope_filter=session_scope(session_id),
+     )
+ 
+     if store is None:
+@@ -139,7 +141,7 @@ def build_memory_snapshot(
+ 
+     try:
+         session_records = len(
+-            _list_store_records(store, [f"session:{session_id}"], limit=1000)
++            _list_store_records(store, [session_scope(session_id)], limit=1000)
+         )
+         agent_records = len(
+             _list_store_records(store, [f"agent:{agent_id}"], limit=1000)
+@@ -168,7 +170,7 @@ def build_memory_snapshot(
+     try:
+         recent_records = _list_store_records(
+             store,
+-            [f"session:{session_id}", f"agent:{agent_id}"],
++            [session_scope(session_id), f"agent:{agent_id}"],
+             limit=max_highlights,
+         )
+         for record in recent_records:
+diff --git a/src/openminion/modules/memory/runtime/remote_transport.py b/src/openminion/modules/memory/runtime/remote_transport.py
+index 8c4d15c6..d076529a 100644
+--- a/src/openminion/modules/memory/runtime/remote_transport.py
++++ b/src/openminion/modules/memory/runtime/remote_transport.py
+@@ -8,6 +8,7 @@ import urllib.request
+ from typing import Any, Callable
+ from uuid import uuid4
+ 
++from openminion.base.memory_scope import session_scope
+ from openminion.modules.memory.constants import MEMORY_CANDIDATE_STATUS_PROPOSED
+ from openminion.modules.memory.models import (
+     ArtifactRef,
+@@ -249,7 +250,7 @@ class RemoteMemoryStore:
+                     continue
+         scope = str(payload.get("scope", "session:remote"))
+         if ":" not in scope:
+-            scope = f"session:{scope or 'remote'}"
++            scope = session_scope(scope or "remote")
+         record_type = str(payload.get("type", "fact"))
+         if not record_type:
+             record_type = "fact"
+@@ -319,7 +320,7 @@ class RemoteMemoryStore:
+     def _parse_candidate(self, payload: dict[str, Any]) -> MemoryCandidate:
+         scope = str(payload.get("proposed_scope", "session:remote"))
+         if ":" not in scope:
+-            scope = f"session:{scope or 'remote'}"
++            scope = session_scope(scope or "remote")
+         candidate_type = str(payload.get("type", "fact"))
+         if not candidate_type:
+             candidate_type = "fact"
+diff --git a/src/openminion/modules/memory/runtime/retrieval_pipeline.py b/src/openminion/modules/memory/runtime/retrieval_pipeline.py
+index 46996309..48b0d879 100644
+--- a/src/openminion/modules/memory/runtime/retrieval_pipeline.py
++++ b/src/openminion/modules/memory/runtime/retrieval_pipeline.py
+@@ -1,6 +1,7 @@
+ import logging
+ from typing import TYPE_CHECKING, Any, Callable, Protocol, cast
+ 
++from openminion.base.memory_scope import session_scope
+ from openminion.modules.prompting.context_blocks import DYNAMIC_MEMORY_BLOCK_HEADER
+ from openminion.modules.memory.errors import MemoryQueryUnavailableError
+ 
+@@ -112,7 +113,7 @@ class RetrievalPipeline:
+         agent_id: str | None = None,
+         project_id: str | None = None,
+     ) -> list[str]:
+-        keys = [f"session:{session_id}", f"agent:{agent_id or self._agent_id}"]
++        keys = [session_scope(session_id), f"agent:{agent_id or self._agent_id}"]
+         if project_id:
+             keys.append(f"project:{project_id}")
+         return keys
+diff --git a/src/openminion/modules/memory/runtime/scope.py b/src/openminion/modules/memory/runtime/scope.py
+index bb04918a..20f90767 100644
+--- a/src/openminion/modules/memory/runtime/scope.py
++++ b/src/openminion/modules/memory/runtime/scope.py
+@@ -10,6 +10,8 @@ from sophiagraph.contracts.errors import (
+     InvalidArgumentError as SophiaInvalidArgumentError,
+ )
+ 
++from openminion.base.memory_scope import session_scope
++
+ from .constants import (
+     MEMORY_SCOPE_BOUNDARY_EVENT_TYPE as _SCOPE_BOUNDARY_EVENT_TYPE,
+     MEMORY_SCOPE_BOUNDARY_LEDGER_MAX_EVENTS as _LEDGER_MAX,
+@@ -159,7 +161,7 @@ def build_agent_read_scopes(
+             raise InvalidArgumentError(
+                 "session_plus_agent mode requires a non-empty session_id"
+             )
+-        scopes = [f"session:{str(session_id).strip()}", agent_scope]
++        scopes = [session_scope(str(session_id).strip()), agent_scope]
+     elif mode == "project_plus_agent":
+         if not (project_id and str(project_id).strip()):
+             raise InvalidArgumentError(
+diff --git a/src/openminion/modules/memory/runtime/session_lifecycle.py b/src/openminion/modules/memory/runtime/session_lifecycle.py
+index 9485b2c3..6f8211f5 100644
+--- a/src/openminion/modules/memory/runtime/session_lifecycle.py
++++ b/src/openminion/modules/memory/runtime/session_lifecycle.py
+@@ -7,6 +7,7 @@ from contextvars import copy_context
+ from datetime import datetime, timedelta, timezone
+ from typing import Any, Mapping
+ 
++from openminion.base.memory_scope import session_scope
+ from openminion.modules.telemetry.trace.phase_timing import active_chat_phase
+ from openminion.modules.memory.runtime.gc import (
+     apply_confidence_decay,
+@@ -47,7 +48,7 @@ class SessionLifecycleMixin:
+     ) -> list[str]:
+         scopes: list[str] = []
+         if session_id:
+-            scopes.append(f"session:{session_id}")
++            scopes.append(session_scope(session_id))
+         scopes.append(f"agent:{self._agent_id}")
+         if self._project_id:
+             scopes.append(f"project:{self._project_id}")
+diff --git a/src/openminion/modules/memory/runtime/turn_recording.py b/src/openminion/modules/memory/runtime/turn_recording.py
+index 681cf086..38ccd94e 100644
+--- a/src/openminion/modules/memory/runtime/turn_recording.py
++++ b/src/openminion/modules/memory/runtime/turn_recording.py
+@@ -1,6 +1,7 @@
+ import sqlite3
+ from typing import Any, NoReturn, cast
+ 
++from openminion.base.memory_scope import session_scope as _session_scope
+ from openminion.base.time import utc_now_iso
+ from openminion.modules.memory.errors import MemctlError, StoreWriteError
+ from openminion.modules.memory.models import MemoryPatchResult, MemoryRecord
+@@ -133,7 +134,7 @@ class TurnRecordingMixin:
+             return False
+ 
+     def _record_session_facts(self, *, facts: list[str], session_id: str) -> int:
+-        session_scope = f"session:{session_id}"
++        session_scope = _session_scope(session_id)
+         facts_added = 0
+         for fact_text in facts:
+             self._write_record(
+@@ -217,7 +218,7 @@ class TurnRecordingMixin:
+             )
+ 
+     def _record_session_todos(self, *, todos_add: list[str], session_id: str) -> int:
+-        session_scope = f"session:{session_id}"
++        session_scope = _session_scope(session_id)
+         todos_added = 0
+         for todo_text in todos_add:
+             self._write_record(
+@@ -239,7 +240,7 @@ class TurnRecordingMixin:
+ 
+     def _complete_session_todos(self, *, todos_done: list[str], session_id: str) -> int:
+         completed = 0
+-        session_scope = f"session:{session_id}"
++        session_scope = _session_scope(session_id)
+         for done_text in todos_done:
+             try:
+                 results = self._service.search(
+diff --git a/src/openminion/modules/memory/runtime/utility_planner.py b/src/openminion/modules/memory/runtime/utility_planner.py
+index 9384b744..631e24bf 100644
+--- a/src/openminion/modules/memory/runtime/utility_planner.py
++++ b/src/openminion/modules/memory/runtime/utility_planner.py
+@@ -8,6 +8,7 @@ import json
+ from pathlib import Path
+ from typing import Any, Mapping
+ 
++from openminion.base.memory_scope import session_scope
+ from openminion.modules.memory.constants import (
+     MEMORY_UTILITY_DISPOSITION_NEEDS_MORE_EVIDENCE,
+     MEMORY_UTILITY_DISPOSITION_REVIEW_ARCHIVE,
+@@ -108,7 +109,7 @@ def stage_utility_plan(plan: UtilityPlan, service: Any) -> UtilityPlan:
+     staged_items: list[UtilityPlanItem] = []
+     for item in plan.items:
+         candidate_id = service.stage_candidate(
+-            scope=f"session:{plan.source_run_id}",
++            scope=session_scope(plan.source_run_id),
+             record_type="fact",
+             title=f"Memory utility review: {item.case_id}",
+             content={
+diff --git a/src/openminion/modules/memory/submissions/sdk_path.py b/src/openminion/modules/memory/submissions/sdk_path.py
+index 4a4797b7..f6e59afa 100644
+--- a/src/openminion/modules/memory/submissions/sdk_path.py
++++ b/src/openminion/modules/memory/submissions/sdk_path.py
+@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
+ from typing import Any, Mapping
+ from uuid import uuid4
+ 
++from openminion.base.memory_scope import session_scope
+ from openminion.base.time import utc_now_iso
+ from openminion.modules.memory.submissions.envelope import (
+     SUBMISSION_ENVELOPE_SCHEMA_VERSION,
+@@ -150,7 +151,7 @@ def _envelope_scope(envelope: SubmissionEnvelope) -> str:
+     """Derive a default scope from the envelope namespace."""
+     ns = envelope.namespace
+     if ns.session_id:
+-        return f"session:{ns.session_id}"
++        return session_scope(ns.session_id)
+     if ns.agent_id:
+         return f"agent:{ns.agent_id}"
+     if ns.project_id:
+diff --git a/src/openminion/modules/memory/surfacing/agent_context.py b/src/openminion/modules/memory/surfacing/agent_context.py
+index 05118577..0ff6b63e 100644
+--- a/src/openminion/modules/memory/surfacing/agent_context.py
++++ b/src/openminion/modules/memory/surfacing/agent_context.py
+@@ -4,6 +4,7 @@ import json
+ import logging
+ from typing import Any, Callable, Mapping
+ 
++from openminion.base.memory_scope import session_scope as _session_scope
+ from openminion.base.time import utc_now_iso
+ from openminion.modules.memory import default_provenance_recorder
+ from openminion.modules.memory.contracts.provenance import (
+@@ -234,7 +235,7 @@ class ContextBuildersMixin:
+     def _memory_records_for_context(
+         self, *, session_id: str, query_text: str, first_turn: bool
+     ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
+-        session_scope = f"session:{session_id}"
++        session_scope = _session_scope(session_id)
+         long_term_scopes = self.context_scopes()
+         query_options = {"query": query_text, "limit": 20}
+         agent_records = (
+diff --git a/src/openminion/modules/tool/runtime/memory.py b/src/openminion/modules/tool/runtime/memory.py
+index f0a61acc..9439a85a 100644
+--- a/src/openminion/modules/tool/runtime/memory.py
++++ b/src/openminion/modules/tool/runtime/memory.py
+@@ -4,6 +4,8 @@ from typing import Any, Protocol, runtime_checkable
+ 
+ from ..errors import ToolRuntimeError
+ 
++from openminion.base.memory_scope import session_scope
++
+ 
+ @dataclass(frozen=True, slots=True)
+ class MemoryAccessContext:
+@@ -20,7 +22,7 @@ class MemoryAccessContext:
+             candidate
+             for candidate in (
+                 f"agent:{self.agent_id}" if self.agent_id else "",
+-                f"session:{self.session_id}" if self.session_id else "",
++                session_scope(self.session_id) if self.session_id else "",
+             )
+             if candidate
+         }
+diff --git a/src/openminion/services/context/adapter.py b/src/openminion/services/context/adapter.py
+index 170b3b57..de03d492 100644
+--- a/src/openminion/services/context/adapter.py
++++ b/src/openminion/services/context/adapter.py
+@@ -3,6 +3,7 @@ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any, Callable, Optional, cast
+ 
++from openminion.base.memory_scope import session_scope
+ from openminion.services.config import resolve_services_env, resolve_services_path
+ from openminion.services.bootstrap.paths import (
+     SERVICES_STATE_DB_FILENAME,
+@@ -60,7 +61,7 @@ class CompactedEpisodeRetriever:
+             k=k,
+             strategy="contextual",
+             filters={
+-                "scope_keys": [f"session:{normalized_session_id}"],
++                "scope_keys": [session_scope(normalized_session_id)],
+                 "types": ["episode"],
+             },
+         )
+diff --git a/src/openminion/services/context/session.py b/src/openminion/services/context/session.py
+index 320539a9..e1718944 100644
+--- a/src/openminion/services/context/session.py
++++ b/src/openminion/services/context/session.py
+@@ -9,6 +9,7 @@ from pathlib import Path
+ from typing import Any, Callable, List
+ from uuid import uuid4
+ 
++from openminion.base.memory_scope import session_scope
+ from openminion.base.config import OpenMinionConfig
+ from openminion.base.types import Message
+ from openminion.modules.context.budget import (
+@@ -850,7 +851,7 @@ def _ingest_compacted_messages(
+                     source_type="episode",
+                     source_ref=source_ref,
+                     text=text,
+-                    scope=f"session:{session_id}",
++                    scope=session_scope(session_id),
+                     tags=["session", "compact", "turn-pair"],
+                     created_at=created_at,
+                 )
+@@ -872,7 +873,7 @@ def _ingest_compacted_messages(
+                     source_type="episode",
+                     source_ref=source_ref,
+                     text=text,
+-                    scope=f"session:{session_id}",
++                    scope=session_scope(session_id),
+                     tags=["session", "compact"],
+                     created_at=msg.created_at,
+                 )
+diff --git a/tests/memory/runtime/test_scope_values.py b/tests/memory/runtime/test_scope_values.py
+new file mode 100644
+index 00000000..870816c3
+--- /dev/null
++++ b/tests/memory/runtime/test_scope_values.py
+@@ -0,0 +1,119 @@
++from __future__ import annotations
++
++from dataclasses import replace
++from pathlib import Path
++
++import pytest
++
++from openminion.base.config import OpenMinionConfig
++from openminion.base.memory_scope import scope_value, session_scope
++from openminion.modules.memory.config import from_base_config
++from openminion.modules.memory.errors import InvalidArgumentError
++from openminion.modules.memory.models import MemoryScope
++from openminion.modules.memory.service import MemoryService
++from openminion.modules.memory.storage.base import ListQueryOptions
++from openminion.modules.memory.storage.sqlite.store import SQLiteMemoryStore
++from openminion.services.agent.memory.gateway_adapter import (
++    MemoryServiceGatewayAdapter,
++)
++
++# A session id an application would choose for itself: `app:owner/repo`.
++# The slash is outside the memory-scope character set.
++SESSION_ID = "triage-minion:openminion/openminion"
++MAPPED_SCOPE = "session:triage-minion:openminion_openminion.8d27e98df740337e"
++
++
++@pytest.mark.parametrize(
++    "session_id",
++    [
++        "plain-session",
++        "my_session",
++        "triage-minion:openminion",
++        "owner.repo.v1",
++        "run-2026-12-05T042622Z",
++    ],
++)
++def test_session_scopes_the_grammar_accepts_are_unchanged(session_id: str) -> None:
++    assert session_scope(session_id) == f"session:{session_id}"
++    assert MemoryScope.parse(session_scope(session_id)).value == session_id
++
++
++@pytest.mark.parametrize(
++    "session_id",
++    ["owner/repo", "with space", "café", "user@example.com", "a/b "],
++)
++def test_other_session_ids_map_to_a_parseable_scope(session_id: str) -> None:
++    scope = session_scope(session_id)
++
++    assert MemoryScope.parse(scope).is_session
++    assert scope_value(scope.split(":", 1)[1]) == scope.split(":", 1)[1]
++
++
++def test_mapping_is_stable_and_unique() -> None:
++    assert session_scope(SESSION_ID) == MAPPED_SCOPE
++    # The readable prefix alone would make these collide.
++    assert session_scope("a/b") != session_scope("a b")
++    assert session_scope("a/b") != session_scope("a_b")
++
++
++def test_a_mapped_scope_never_collides_with_a_plain_one() -> None:
++    assert session_scope("a/b").split(":", 1)[1] != "a_b"
++    assert session_scope("a_b") == "session:a_b"
++
++
++def test_an_empty_session_id_still_fails_to_form_a_scope() -> None:
++    with pytest.raises(InvalidArgumentError):
++        MemoryScope.parse(session_scope(""))
++
++
++def _memory_config():
++    cfg = from_base_config(
++        base_config=OpenMinionConfig(),
++        home_root=Path("/tmp/openminion-home"),
++        data_root=Path("/tmp/openminion-data"),
++    )
++    return replace(
++        cfg,
++        candidate_learning=replace(
++            cfg.candidate_learning,
++            auto_extract_enabled=False,
++            auto_extract_notify=False,
++        ),
++    )
++
++
++def _adapter(tmp_path: Path) -> tuple[MemoryService, MemoryServiceGatewayAdapter]:
++    store = SQLiteMemoryStore(tmp_path / "memory.db")
++    service = MemoryService(store=store)
++    adapter = MemoryServiceGatewayAdapter(
++        service,
++        agent_id="triage-agent",
++        memory_config=_memory_config(),
++        capsule_max_chars=2400,
++    )
++    return service, adapter
++
++
++def test_session_id_outside_the_scope_charset_keeps_memory_available(
++    tmp_path: Path,
++) -> None:
++    service, adapter = _adapter(tmp_path)
++    adapter.record_turn(
++        session_id=SESSION_ID,
++        run_id="run-1",
++        request_id="req-1",
++        channel="console",
++        target="go",
++        user_message="remember: the staging deploy uses port 8081",
++        assistant_message="Noted.",
++    )
++
++    capsule, meta = adapter.build_context_with_metadata(
++        session_id=SESSION_ID,
++        user_message="which port does staging deploy use?",
++    )
++
++    assert meta["memory_context_status"] == "healthy"
++    assert "8081" in capsule
++    records = service.list(ListQueryOptions(scopes=[MAPPED_SCOPE], limit=10))
++    assert any("8081" in str(getattr(record, "content", "")) for record in records)
+-- 
+2.47.3
+
