@@ -1,21 +1,20 @@
 name: apply-patch
 on:
   workflow_dispatch:
-  permissions:
-    contents: write
-    jobs:
-      apply:
-          runs-on: ubuntu-latest
-              steps:
-                    - uses: actions/checkout@v4
-                          - name: Create fix branch from upstream main
-                                  run: |
-                                            cp fix.patch /tmp/fix.patch
-                                                      git config user.name "SIMSUE Labs"
-                                                                git config user.email "simsue1234@gmail.com"
-                                                                          git remote add upstream https://github.com/openminion/openminion.git
-                                                                                    git fetch upstream main
-                                                                                              git checkout -b fix/memory-session-scope-id a9a798c2
-                                                                                                        git am /tmp/fix.patch
-                                                                                                                  git push origin fix/memory-session-scope-id
-                                                                                                                  
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create fix branch from upstream main
+        run: |
+          cp fix.patch /tmp/fix.patch
+          git config user.name "SIMSUE Labs"
+          git config user.email "simsue1234@gmail.com"
+          git remote add upstream https://github.com/openminion/openminion.git
+          git fetch upstream main
+          git checkout -b fix/memory-session-scope-id a9a798c2
+          git am /tmp/fix.patch
+          git push origin fix/memory-session-scope-id
